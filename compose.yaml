@@ -1,0 +1,152 @@
+# Family applications on one machine of the home network.
+# Usage: put this file and a filled-in `.env` (from `.env.example`) in the same
+# folder, then run `docker compose up -d`. See README.md.
+#
+#   http://<machine>:3000  Kaonty
+#   http://<machine>:3001  Sakafoko
+#   http://<machine>:3002  Tantam-Bola
+name: family
+
+x-app: &app
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      KAONTY_DB_PASSWORD: ${KAONTY_DB_PASSWORD:?Set KAONTY_DB_PASSWORD in .env}
+      SAKAFOKO_DB_PASSWORD: ${SAKAFOKO_DB_PASSWORD:?Set SAKAFOKO_DB_PASSWORD in .env}
+      TANTAM_BOLA_DB_PASSWORD: ${TANTAM_BOLA_DB_PASSWORD:?Set TANTAM_BOLA_DB_PASSWORD in .env}
+    configs:
+      - source: create-databases
+        target: /docker-entrypoint-initdb.d/create-databases.sh
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  kaonty:
+    <<: *app
+    image: ghcr.io/toki-niaina/kaonty:${KAONTY_VERSION:-latest}
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/kaonty
+      DB_USER: kaonty
+      DB_PASSWORD: ${KAONTY_DB_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      # The home network uses plain HTTP.
+      AUTH_REFRESH_COOKIE_SECURE: "false"
+    volumes:
+      # Private volume holding the administrator recovery file.
+      - kaonty-recovery:/recovery
+
+  sakafoko:
+    <<: *app
+    image: ghcr.io/toki-niaina/sakafoko:${SAKAFOKO_VERSION:-latest}
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/sakafoko
+      DB_USER: sakafoko
+      DB_PASSWORD: ${SAKAFOKO_DB_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+
+  tantam-bola:
+    <<: *app
+    image: ghcr.io/toki-niaina/tantam-bola:${TANTAM_BOLA_VERSION:-latest}
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/tantam_bola
+      DB_USER: tantam_bola
+      DB_PASSWORD: ${TANTAM_BOLA_DB_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+      TANTAM_BOLA_TIME_ZONE: ${TANTAM_BOLA_TIME_ZONE:-Indian/Antananarivo}
+
+  # Single entry point. Each app is served on its own port; its Kaonty
+  # authentication calls are forwarded to Kaonty on the same address, so the
+  # browser never calls another origin.
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [kaonty, sakafoko, tantam-bola]
+    ports:
+      - "3000:3000"
+      - "3001:3001"
+      - "3002:3002"
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+
+  # Daily compressed dump of each database into ./backups, kept 14 days.
+  backup:
+    image: postgres:17
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGUSER: postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - ./backups:/backups
+    entrypoint:
+      - sh
+      - -c
+      - |
+        while true; do
+          for db in kaonty sakafoko tantam_bola; do
+            pg_dump -Fc "$$db" > "/backups/$$db-$$(date +%F).dump" && echo "backup $$db done"
+          done
+          find /backups -name '*.dump' -mtime +14 -delete
+          sleep 86400
+        done
+
+configs:
+  caddyfile:
+    content: |
+      {
+        auto_https off
+        admin off
+      }
+      (kaonty_auth) {
+        @kaonty path /api/auth/* /api/family/*
+        handle @kaonty {
+          reverse_proxy kaonty:8080
+        }
+      }
+      :3000 {
+        reverse_proxy kaonty:8080
+      }
+      :3001 {
+        import kaonty_auth
+        handle {
+          reverse_proxy sakafoko:8081
+        }
+      }
+      :3002 {
+        import kaonty_auth
+        handle {
+          reverse_proxy tantam-bola:8082
+        }
+      }
+  create-databases:
+    content: |
+      #!/bin/sh
+      set -eu
+      for app in kaonty:$$KAONTY_DB_PASSWORD sakafoko:$$SAKAFOKO_DB_PASSWORD tantam_bola:$$TANTAM_BOLA_DB_PASSWORD; do
+        name=$${app%%:*}
+        password=$${app#*:}
+        psql -v ON_ERROR_STOP=1 -U postgres -v name="$$name" -v password="$$password" <<'SQL'
+      CREATE USER :"name" WITH PASSWORD :'password';
+      CREATE DATABASE :"name" OWNER :"name";
+      SQL
+      done
+
+volumes:
+  postgres-data:
+  kaonty-recovery:
